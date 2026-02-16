@@ -24,32 +24,34 @@
 
 ## 1. Architecture Overview
 
-Atlas is structured as three primary layers:
+Atlas is structured as three primary layers, unified on the **Supabase** platform:
 
 ```
 ┌─────────────────────────────────────────────────────┐
 │                  Omni-Sidebar (UI)                  │
 │          Browser Extension / Desktop Overlay         │
 ├─────────────────────────────────────────────────────┤
-│                  API Gateway (REST + WebSocket)      │
+│          Supabase Edge Functions (API Layer)         │
+│          Supabase Realtime (WebSocket)               │
 ├──────────┬──────────┬──────────┬────────────────────┤
 │ Context  │ Synth    │ Priority │  Integration       │
 │ Engine   │ Engine   │ Engine   │  Adapters          │
 │(Graph-RAG)│(Draft   │(RICE     │ (Jira, Slack,     │
 │          │ Gen)     │ Scoring) │  Notion, Figma)    │
 ├──────────┴──────────┴──────────┴────────────────────┤
-│              Data Layer (PostgreSQL + Neo4j)         │
-│              Message Queue (Redis / BullMQ)          │
-│              Vector Store (pgvector)                 │
+│            Supabase (PostgreSQL + pgvector)          │
+│            Supabase Auth (RBAC + RLS)                │
+│            pg-boss (Postgres-native Job Queue)       │
 └─────────────────────────────────────────────────────┘
 ```
 
 **Key architectural decisions:**
 
+- **Supabase as unified backend** — Postgres (relational + vector + graph-as-tables), Auth, Realtime, Edge Functions, and Storage in one managed platform
 - **Monorepo** using Turborepo — shared types and utilities across frontend, backend, and extension
-- **Event-driven ingestion** — integration adapters push events to a queue; the Context Engine processes asynchronously
-- **Graph-RAG** — Neo4j stores entity relationships (features, stakeholders, decisions); pgvector stores embeddings for semantic search
-- **Stateless API servers** — horizontally scalable behind a load balancer
+- **Event-driven ingestion** — integration adapters push events to a Postgres-backed queue (pg-boss); the Context Engine processes asynchronously
+- **Graph-in-Postgres** — Entity relationships modeled as adjacency tables with recursive CTEs for traversal; pgvector for semantic search. Avoids a separate Neo4j dependency for MVP. Can migrate to Neo4j later if graph complexity demands it.
+- **Row Level Security (RLS)** — Supabase RLS policies enforce RBAC at the database layer, ensuring workspace and role isolation by default
 
 ---
 
@@ -59,13 +61,15 @@ Atlas is structured as three primary layers:
 |---|---|---|
 | Frontend (Sidebar) | Next.js 14, React 18, TypeScript | SSR for web dashboard; React for extension popup |
 | Browser Extension | Chrome Extension Manifest V3 (React) | Content script injects sidebar overlay |
-| API Server | Node.js, Express, TypeScript | Shared language with frontend; strong async I/O |
-| Graph Database | Neo4j | Native graph traversal for entity relationships |
-| Relational DB | PostgreSQL + pgvector | Structured data + vector similarity search |
-| Queue | Redis + BullMQ | Job scheduling for async ingestion & processing |
+| Backend Platform | **Supabase** | Unified Postgres, Auth, Realtime, Edge Functions, Storage |
+| API Server | Supabase Edge Functions (Deno) + Next.js API routes | Edge Functions for webhooks & heavy processing; Next.js routes for SSR-coupled endpoints |
+| Database | Supabase PostgreSQL + **pgvector** | Relational data + vector similarity + graph-as-tables in one DB |
+| Graph Layer | PostgreSQL adjacency tables + recursive CTEs | Entity relationships modeled in Postgres; avoids separate Neo4j for MVP |
+| Queue | **pg-boss** (Postgres-native) | Job scheduling without Redis; runs inside the same Supabase Postgres instance |
+| Auth | **Supabase Auth** + Row Level Security | Built-in auth with RLS policies for workspace/role isolation |
+| Realtime | **Supabase Realtime** | Postgres CDC → WebSocket for live sidebar updates |
 | LLM Orchestration | LangChain.js + OpenAI API (GPT-4) | RAG pipeline, entity extraction, draft generation |
-| Auth | Clerk or Auth0 | RBAC, OAuth for third-party integrations |
-| Deployment | Docker, AWS (ECS/Fargate), Vercel (frontend) | Scalable containerized backend; edge frontend |
+| Deployment | Supabase (managed) + Vercel (frontend) | Minimal infra management; edge frontend |
 | Monorepo | Turborepo + pnpm | Shared packages, parallel builds |
 
 ---
@@ -76,18 +80,20 @@ Atlas is structured as three primary layers:
 
 The core intelligence layer responsible for:
 
-1. **Ingestion Pipeline** — Receives raw text from integration adapters (Slack messages, Jira tickets, Notion pages)
+1. **Ingestion Pipeline** — Receives raw text from integration adapters (Slack messages, Jira tickets, Notion pages) via pg-boss queue
 2. **Entity Extraction** — Uses LLM-based NER to identify Features, Stakeholders, Deadlines, Risks, Decisions
-3. **Graph Construction** — Writes extracted entities and relationships to Neo4j
+3. **Graph Construction** — Writes extracted entities and relationships to Postgres adjacency tables (`entities`, `entity_relationships`)
 4. **Embedding Generation** — Generates vector embeddings (OpenAI `text-embedding-3-small`) stored in pgvector
-5. **Retrieval** — On query, performs hybrid retrieval: graph traversal (structured relationships) + vector similarity (semantic relevance)
-6. **Relevance Scoring** — Computes a Context Relevance score (CR) combining graph distance, semantic similarity, and recency decay
+5. **Retrieval** — On query, performs hybrid retrieval: recursive CTE graph traversal (structured relationships) + pgvector similarity search (semantic relevance)
+6. **Relevance Scoring** — Computes a Context Relevance score (CR) combining graph hop distance, cosine similarity, and recency decay
 
 ```
-Raw Text → Entity Extraction → Graph Write + Embed → Index
-                                                       ↓
-User Query → Graph Traversal + Vector Search → Re-rank → Response with Citations
+Raw Text → Entity Extraction → Postgres Graph Write + Embed → Index
+                                                                ↓
+User Query → Recursive CTE Traversal + Vector Search → Re-rank → Response with Citations
 ```
+
+> **Why Postgres instead of Neo4j for MVP:** Entity graphs in a typical PM workspace are moderate in size (thousands, not millions of nodes). Postgres recursive CTEs handle 3–5 hop traversals efficiently at this scale. This eliminates an entire infrastructure dependency. If graph complexity grows beyond MVP, Neo4j can be introduced as a read-replica with a sync pipeline from Postgres.
 
 ### 3.2 Synthesis Engine
 
@@ -130,87 +136,170 @@ interface IntegrationAdapter {
 
 ## 4. Data Models
 
-### 4.1 PostgreSQL (Relational)
+All tables live in a single **Supabase PostgreSQL** database. Row Level Security (RLS) policies on every table enforce workspace isolation.
 
-```
-users
-  id              UUID PK
-  email           VARCHAR UNIQUE
-  name            VARCHAR
-  role            ENUM('admin','pm','viewer')
-  created_at      TIMESTAMP
+> **Note on auth.users:** Supabase Auth manages the `auth.users` table automatically. The `profiles` table below extends it with app-specific fields.
+
+### 4.1 Core Tables
+
+```sql
+-- Extends Supabase auth.users with app-specific data
+profiles
+  id              UUID PK (references auth.users.id)
+  display_name    VARCHAR
+  avatar_url      VARCHAR
+  created_at      TIMESTAMP DEFAULT now()
 
 workspaces
-  id              UUID PK
-  name            VARCHAR
-  created_at      TIMESTAMP
+  id              UUID PK DEFAULT gen_random_uuid()
+  name            VARCHAR NOT NULL
+  created_at      TIMESTAMP DEFAULT now()
 
 workspace_members
   workspace_id    UUID FK → workspaces.id
-  user_id         UUID FK → users.id
-  role            ENUM('owner','member')
+  user_id         UUID FK → profiles.id
+  role            VARCHAR CHECK (role IN ('owner','admin','pm','viewer'))
+  PRIMARY KEY (workspace_id, user_id)
 
 integrations
-  id              UUID PK
+  id              UUID PK DEFAULT gen_random_uuid()
   workspace_id    UUID FK → workspaces.id
-  provider        ENUM('slack','jira','notion','figma','gong')
-  credentials     JSONB (encrypted)
-  status          ENUM('active','disconnected','error')
+  provider        VARCHAR CHECK (provider IN ('slack','jira','notion','figma','gong'))
+  credentials     JSONB NOT NULL          -- encrypted via Supabase Vault
+  status          VARCHAR DEFAULT 'active' CHECK (status IN ('active','disconnected','error'))
   last_synced_at  TIMESTAMP
+  created_at      TIMESTAMP DEFAULT now()
 
 documents
-  id              UUID PK
+  id              UUID PK DEFAULT gen_random_uuid()
   workspace_id    UUID FK → workspaces.id
-  type            ENUM('prd','user_story','spec','meeting_note')
-  title           VARCHAR
+  type            VARCHAR CHECK (type IN ('prd','user_story','spec','meeting_note'))
+  title           VARCHAR NOT NULL
   content         TEXT
-  status          ENUM('draft','review','published')
-  source_refs     JSONB (array of deep-link citations)
-  created_by      UUID FK → users.id
-  created_at      TIMESTAMP
-  updated_at      TIMESTAMP
+  status          VARCHAR DEFAULT 'draft' CHECK (status IN ('draft','review','published'))
+  source_refs     JSONB DEFAULT '[]'      -- array of deep-link citations
+  created_by      UUID FK → profiles.id
+  created_at      TIMESTAMP DEFAULT now()
+  updated_at      TIMESTAMP DEFAULT now()
 
 raw_events
-  id              UUID PK
+  id              UUID PK DEFAULT gen_random_uuid()
   workspace_id    UUID FK → workspaces.id
   integration_id  UUID FK → integrations.id
-  external_id     VARCHAR
-  event_type      VARCHAR
-  payload         JSONB
+  external_id     VARCHAR NOT NULL
+  event_type      VARCHAR NOT NULL
+  payload         JSONB NOT NULL
   processed       BOOLEAN DEFAULT false
-  created_at      TIMESTAMP
+  created_at      TIMESTAMP DEFAULT now()
+  UNIQUE (integration_id, external_id)    -- deduplication
+```
 
-embeddings (pgvector)
-  id              UUID PK
-  entity_id       VARCHAR (references Neo4j node ID)
+### 4.2 Graph-in-Postgres (Entity & Relationship Tables)
+
+The knowledge graph is modeled as two tables — one for nodes (entities) and one for edges (relationships). This replaces Neo4j while retaining the same conceptual model.
+
+```sql
+entities
+  id              UUID PK DEFAULT gen_random_uuid()
   workspace_id    UUID FK → workspaces.id
-  embedding       VECTOR(1536)
-  content_hash    VARCHAR
-  created_at      TIMESTAMP
+  type            VARCHAR NOT NULL CHECK (type IN (
+                    'feature','stakeholder','decision','risk',
+                    'deadline','document','external_source'))
+  name            VARCHAR NOT NULL
+  properties      JSONB DEFAULT '{}'      -- type-specific fields:
+                                          --   feature: {description, status}
+                                          --   stakeholder: {role}
+                                          --   decision: {summary, rationale, source_url, decided_at}
+                                          --   risk: {description, severity}
+                                          --   deadline: {date, description}
+                                          --   external_source: {provider, external_id, url}
+  created_at      TIMESTAMP DEFAULT now()
+  updated_at      TIMESTAMP DEFAULT now()
+
+entity_relationships
+  id              UUID PK DEFAULT gen_random_uuid()
+  workspace_id    UUID FK → workspaces.id
+  source_id       UUID FK → entities.id ON DELETE CASCADE
+  target_id       UUID FK → entities.id ON DELETE CASCADE
+  type            VARCHAR NOT NULL CHECK (type IN (
+                    'requested','decided','affects','sourced_from',
+                    'has_risk','has_deadline','documented_in',
+                    'depends_on','conflicts_with'))
+  properties      JSONB DEFAULT '{}'      -- edge metadata (e.g., confidence, timestamp)
+  created_at      TIMESTAMP DEFAULT now()
+  UNIQUE (source_id, target_id, type)     -- prevent duplicate edges
+
+-- Indexes for efficient graph traversal
+CREATE INDEX idx_entity_relationships_source ON entity_relationships(source_id);
+CREATE INDEX idx_entity_relationships_target ON entity_relationships(target_id);
+CREATE INDEX idx_entities_workspace_type ON entities(workspace_id, type);
 ```
 
-### 4.2 Neo4j (Graph)
+**Example: Recursive CTE for multi-hop traversal**
 
+```sql
+-- Find all entities within 3 hops of a given feature
+WITH RECURSIVE graph_walk AS (
+  SELECT target_id AS entity_id, type AS rel_type, 1 AS depth
+  FROM entity_relationships
+  WHERE source_id = $1 AND workspace_id = $2
+
+  UNION ALL
+
+  SELECT er.target_id, er.type, gw.depth + 1
+  FROM entity_relationships er
+  JOIN graph_walk gw ON er.source_id = gw.entity_id
+  WHERE gw.depth < 3 AND er.workspace_id = $2
+)
+SELECT DISTINCT e.*, gw.depth, gw.rel_type
+FROM graph_walk gw
+JOIN entities e ON e.id = gw.entity_id;
 ```
-Node Labels:
-  (:Feature {id, name, description, status, workspace_id})
-  (:Stakeholder {id, name, role, workspace_id})
-  (:Decision {id, summary, rationale, source_url, timestamp, workspace_id})
-  (:Risk {id, description, severity, workspace_id})
-  (:Deadline {id, date, description, workspace_id})
-  (:Document {id, type, title, workspace_id})
-  (:ExternalSource {id, provider, external_id, url, workspace_id})
 
-Relationships:
-  (:Stakeholder)-[:REQUESTED]->(:Feature)
-  (:Stakeholder)-[:DECIDED]->(:Decision)
-  (:Decision)-[:AFFECTS]->(:Feature)
-  (:Decision)-[:SOURCED_FROM]->(:ExternalSource)
-  (:Feature)-[:HAS_RISK]->(:Risk)
-  (:Feature)-[:HAS_DEADLINE]->(:Deadline)
-  (:Feature)-[:DOCUMENTED_IN]->(:Document)
-  (:Feature)-[:DEPENDS_ON]->(:Feature)
-  (:Feature)-[:CONFLICTS_WITH]->(:Feature)
+### 4.3 Embeddings (pgvector)
+
+```sql
+-- Enable the extension (already available in Supabase)
+CREATE EXTENSION IF NOT EXISTS vector;
+
+embeddings
+  id              UUID PK DEFAULT gen_random_uuid()
+  entity_id       UUID FK → entities.id ON DELETE CASCADE
+  workspace_id    UUID FK → workspaces.id
+  content_text    TEXT NOT NULL            -- the text that was embedded
+  embedding       VECTOR(1536) NOT NULL    -- OpenAI text-embedding-3-small
+  content_hash    VARCHAR NOT NULL         -- skip re-embedding unchanged content
+  created_at      TIMESTAMP DEFAULT now()
+
+-- HNSW index for fast approximate nearest neighbor search
+CREATE INDEX idx_embeddings_vector ON embeddings
+  USING hnsw (embedding vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64);
+```
+
+### 4.4 Row Level Security (RLS) Policies
+
+```sql
+-- Example: workspace-scoped access on entities table
+ALTER TABLE entities ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view entities in their workspaces" ON entities
+  FOR SELECT USING (
+    workspace_id IN (
+      SELECT workspace_id FROM workspace_members
+      WHERE user_id = auth.uid()
+    )
+  );
+
+CREATE POLICY "PMs and admins can insert entities" ON entities
+  FOR INSERT WITH CHECK (
+    workspace_id IN (
+      SELECT workspace_id FROM workspace_members
+      WHERE user_id = auth.uid() AND role IN ('owner','admin','pm')
+    )
+  );
+
+-- Similar policies applied to all tables
 ```
 
 ---
@@ -221,14 +310,16 @@ Relationships:
 
 | Task | Details |
 |---|---|
-| Monorepo setup | Turborepo + pnpm workspaces: `apps/web`, `apps/api`, `apps/extension`, `packages/shared`, `packages/ui` |
-| CI/CD pipeline | GitHub Actions: lint, typecheck, test, build on every PR |
-| Database provisioning | PostgreSQL (with pgvector extension), Neo4j, Redis — Docker Compose for local dev |
-| Auth scaffold | Clerk/Auth0 integration with RBAC roles (admin, pm, viewer) |
-| Environment config | `.env` management, secrets in AWS Secrets Manager / Doppler |
-| Shared types package | `packages/shared` — TypeScript interfaces for entities, API contracts, adapter interfaces |
+| Monorepo setup | Turborepo + pnpm workspaces: `apps/web`, `apps/extension`, `packages/shared`, `packages/ui`, `supabase/` (migrations & Edge Functions) |
+| Supabase project setup | Create Supabase project; enable pgvector extension; configure Auth providers (email, Google, GitHub) |
+| Database schema | Run initial migration: `profiles`, `workspaces`, `workspace_members`, `integrations`, `entities`, `entity_relationships`, `embeddings`, `documents`, `raw_events` |
+| RLS policies | Write and test Row Level Security policies for all tables |
+| CI/CD pipeline | GitHub Actions: lint, typecheck, test, build on every PR; Supabase CLI for migration checks |
+| Auth scaffold | Supabase Auth integration in Next.js (`@supabase/ssr`); RBAC via `workspace_members.role` + RLS |
+| Environment config | `.env.local` for Supabase URL + anon key; secrets in Supabase Vault for OAuth tokens |
+| Shared types package | `packages/shared` — TypeScript interfaces for entities, API contracts, adapter interfaces; generate types from Supabase schema (`supabase gen types`) |
 
-**Deliverable:** Running monorepo with CI, auth, and empty app shells.
+**Deliverable:** Running monorepo with CI, Supabase Auth, database schema with RLS, and empty app shells.
 
 ---
 
@@ -237,13 +328,14 @@ Relationships:
 | Task | Details |
 |---|---|
 | Adapter interface | Define `IntegrationAdapter` contract in `packages/shared` |
-| Slack adapter | OAuth2 install flow, webhook listener for messages/threads, historical sync via `conversations.history` |
-| Jira adapter | OAuth2, webhook for issue create/update/transition, bulk sync via REST API |
-| Notion adapter | OAuth2, webhook (polling — Notion lacks real webhooks), page content sync |
-| Ingestion queue | BullMQ workers consuming `raw_events`, deduplication by `external_id` |
+| Slack adapter | OAuth2 install flow; Supabase Edge Function for Events API webhook; historical sync via `conversations.history` |
+| Jira adapter | OAuth2 (Atlassian Connect); Edge Function for issue webhooks; bulk sync via REST v3 |
+| Notion adapter | OAuth2 (Notion Integration); polling-based sync via Supabase CRON (pg_cron); page content sync |
+| Ingestion queue | **pg-boss** running in a lightweight worker process; consumes `raw_events`, deduplication by `(integration_id, external_id)` unique constraint |
+| OAuth credentials | Store tokens via **Supabase Vault** (encrypted secrets); refresh token rotation logic in Edge Functions |
 | OAuth flow UI | Settings page in `apps/web` to connect/disconnect integrations |
 
-**Deliverable:** Users can connect Slack, Jira, Notion. Raw events flow into the database via queue.
+**Deliverable:** Users can connect Slack, Jira, Notion. Raw events flow into Supabase Postgres via pg-boss queue.
 
 ---
 
@@ -251,14 +343,15 @@ Relationships:
 
 | Task | Details |
 |---|---|
-| Entity extraction service | LLM-based NER pipeline: raw text → structured entities (Feature, Stakeholder, Decision, Risk, Deadline) |
-| Graph writer | Service that writes extracted entities + relationships to Neo4j |
-| Embedding pipeline | Generate embeddings for entities and raw text chunks; store in pgvector |
-| Hybrid retrieval | Query service: Cypher graph traversal + pgvector similarity search |
-| Relevance scoring | Implement CR formula: weighted combination of graph distance, cosine similarity, and time decay |
-| Citation generation | Attach deep-link source URLs to every retrieved context chunk |
+| Entity extraction service | LLM-based NER pipeline: raw text → structured entities (Feature, Stakeholder, Decision, Risk, Deadline). Runs as pg-boss job handler. |
+| Graph writer | Write extracted entities to `entities` table and relationships to `entity_relationships` table in Supabase Postgres |
+| Embedding pipeline | Generate embeddings (OpenAI `text-embedding-3-small`) for entities and raw text chunks; store in `embeddings` table via pgvector |
+| Hybrid retrieval | Query service combining: **(a)** recursive CTE graph traversal on `entity_relationships` + **(b)** pgvector cosine similarity search on `embeddings` |
+| Supabase RPC functions | Create Postgres functions (`rpc`) for graph traversal and vector search, callable from the Supabase client SDK |
+| Relevance scoring | Implement CR formula: weighted combination of graph hop distance, cosine similarity, and time decay |
+| Citation generation | Attach deep-link source URLs (from `entities.properties` and `raw_events.payload`) to every retrieved context chunk |
 
-**Deliverable:** Given any text query, Atlas returns ranked, cited context from connected tools.
+**Deliverable:** Given any text query, Atlas returns ranked, cited context from connected tools — all within Supabase Postgres.
 
 ---
 
@@ -267,10 +360,10 @@ Relationships:
 | Task | Details |
 |---|---|
 | Prompt templates | Structured templates for: PRD sections, Jira acceptance criteria, user stories, technical constraints |
-| Draft generation API | Endpoint that accepts a topic/query, retrieves context, generates structured draft with citations |
+| Draft generation API | Supabase Edge Function that accepts a topic/query, calls Context Engine RPCs, generates structured draft with citations via LLM |
 | Iterative refinement | User can provide inline feedback; Atlas regenerates specific sections |
-| Jira sync | Push generated acceptance criteria / user stories back to Jira tickets |
-| Document storage | Save drafts in PostgreSQL `documents` table with version history |
+| Jira sync | Push generated acceptance criteria / user stories back to Jira via adapter |
+| Document storage | Save drafts in Supabase `documents` table with version history; Supabase Realtime broadcasts updates to open editors |
 
 **Deliverable:** Atlas can generate PRD drafts and Jira acceptance criteria grounded in real context.
 
@@ -281,12 +374,13 @@ Relationships:
 | Task | Details |
 |---|---|
 | Chrome extension scaffold | Manifest V3, content script injection, side panel API |
+| Supabase client in extension | Initialize `@supabase/supabase-js` in service worker; share auth session with web app |
 | Active-page detection | Content script reads current URL and page content to determine context (Jira ticket, Notion doc, etc.) |
 | Sidebar UI components | Chat interface, suggestion cards, citation links, document preview |
 | Jira overlay | When on a Jira ticket page: show suggested acceptance criteria, context notes, priority score |
 | Notion/Docs overlay | Contextual autocomplete suggestions when editing PRDs |
-| Real-time updates | WebSocket connection from sidebar to API for live suggestions |
-| Web dashboard | Full-featured Next.js app: workspace settings, integration management, document library, search |
+| Real-time updates | **Supabase Realtime** subscription from sidebar for live suggestion pushes (Postgres CDC on `documents` and `entities` tables) |
+| Web dashboard | Full-featured Next.js app: workspace settings, integration management, document library, search — uses `@supabase/ssr` for server-side auth |
 
 **Deliverable:** Working browser extension with contextual sidebar on Jira and Notion pages.
 
@@ -311,13 +405,13 @@ Relationships:
 
 | Task | Details |
 |---|---|
-| Latency optimization | Target < 2s for contextual suggestions; caching, streaming responses, edge deployment |
-| Error handling | Graceful degradation when integrations disconnect; retry logic; user-facing error states |
+| Latency optimization | Target < 2s for contextual suggestions; Supabase connection pooling (PgBouncer); streaming LLM responses; edge caching |
+| Error handling | Graceful degradation when integrations disconnect; pg-boss retry logic; user-facing error states |
 | Onboarding flow | Guided setup wizard: connect tools → initial sync → first query |
 | Analytics instrumentation | Track WAU, draft-to-publish velocity, ticket clarity score (KPIs from PRD) |
-| Load testing | Simulate 100+ concurrent users; identify bottlenecks |
-| Security audit | RBAC enforcement review, credential encryption verification, penetration testing |
-| Documentation | API docs (OpenAPI), user guide, admin setup guide |
+| Load testing | Simulate 100+ concurrent users; identify Supabase plan limits and bottlenecks |
+| Security audit | RLS policy review; Supabase Vault credential verification; penetration testing |
+| Documentation | API docs (OpenAPI for Edge Functions), user guide, admin setup guide |
 
 **Deliverable:** Production-ready MVP.
 
@@ -325,60 +419,66 @@ Relationships:
 
 ## 6. API Design
 
-### Core Endpoints
+Atlas uses a **hybrid API approach**:
+- **Supabase Client SDK** — Direct database access for CRUD operations (protected by RLS)
+- **Supabase RPC** — Postgres functions for complex queries (graph traversal, vector search)
+- **Supabase Edge Functions** — Custom Deno functions for LLM calls, webhook handlers, and integration logic
+- **Next.js API Routes** — OAuth callback handlers and SSR-coupled endpoints
+
+### Supabase Client SDK (Direct Access via RLS)
 
 ```
-Auth & Users
-  POST   /api/auth/login
-  POST   /api/auth/logout
-  GET    /api/users/me
-  PATCH  /api/users/me
+-- These use supabase.from('table').select/insert/update/delete()
+-- RLS policies enforce authorization automatically
 
-Workspaces
-  POST   /api/workspaces
-  GET    /api/workspaces/:id
-  PATCH  /api/workspaces/:id
-  GET    /api/workspaces/:id/members
-
-Integrations
-  GET    /api/workspaces/:id/integrations
-  POST   /api/workspaces/:id/integrations/:provider/connect
-  DELETE /api/workspaces/:id/integrations/:integrationId
-  POST   /api/workspaces/:id/integrations/:integrationId/sync
-
-Context Engine
-  POST   /api/context/query          — Hybrid retrieval with citations
-  GET    /api/context/entities        — List extracted entities
-  GET    /api/context/graph           — Subgraph for a given entity
-
-Synthesis
-  POST   /api/synthesis/draft         — Generate document draft
-  POST   /api/synthesis/refine        — Refine a section with feedback
-  POST   /api/synthesis/acceptance-criteria  — Generate AC for a Jira ticket
-
-Documents
-  GET    /api/documents               — List documents
-  POST   /api/documents               — Create/save document
-  GET    /api/documents/:id           — Get document with version history
-  PATCH  /api/documents/:id           — Update document
-  POST   /api/documents/:id/publish   — Publish & sync to external tools
-
-Priority
-  GET    /api/priority/scores         — Get ranked feature list
-  GET    /api/priority/features/:id   — Get RICE breakdown for a feature
-
-Webhooks (inbound)
-  POST   /api/webhooks/slack
-  POST   /api/webhooks/jira
-  POST   /api/webhooks/notion
+Profiles         supabase.from('profiles')
+Workspaces       supabase.from('workspaces')
+Members          supabase.from('workspace_members')
+Documents        supabase.from('documents')
+Entities         supabase.from('entities')
+Integrations     supabase.from('integrations')
 ```
 
-### WebSocket Events
+### Supabase RPC (Postgres Functions)
+
+```sql
+-- Complex queries exposed as callable functions
+rpc.context_query(query_embedding, workspace_id, limit)      — Hybrid vector + graph retrieval
+rpc.graph_traverse(entity_id, workspace_id, max_depth)        — Recursive CTE traversal
+rpc.priority_scores(workspace_id)                             — RICE-ranked feature list
+rpc.similar_entities(embedding, workspace_id, threshold)      — Vector similarity search
+```
+
+### Supabase Edge Functions
 
 ```
-sidebar:context-update    — Push new context when active page changes
-sidebar:suggestion        — Push real-time suggestion cards
-sidebar:draft-stream      — Stream draft generation tokens
+POST   /functions/v1/synthesis/draft              — Generate document draft (LLM)
+POST   /functions/v1/synthesis/refine             — Refine a section with feedback (LLM)
+POST   /functions/v1/synthesis/acceptance-criteria — Generate AC for a Jira ticket (LLM)
+POST   /functions/v1/webhooks/slack               — Slack Events API handler
+POST   /functions/v1/webhooks/jira                — Jira webhook handler
+POST   /functions/v1/integrations/sync            — Trigger manual sync for an integration
+POST   /functions/v1/context/extract              — Run entity extraction on raw events (LLM)
+```
+
+### Next.js API Routes
+
+```
+GET/POST  /api/auth/callback/slack    — Slack OAuth callback
+GET/POST  /api/auth/callback/jira     — Jira OAuth callback
+GET/POST  /api/auth/callback/notion   — Notion OAuth callback
+POST      /api/documents/:id/publish  — Publish & sync to external tools
+```
+
+### Supabase Realtime (WebSocket)
+
+```
+-- Client subscribes to Postgres changes via Supabase Realtime
+supabase.channel('sidebar')
+  .on('postgres_changes', { table: 'documents', filter: 'workspace_id=eq.xxx' })  — Doc updates
+  .on('postgres_changes', { table: 'entities', filter: 'workspace_id=eq.xxx' })   — New entities
+  .on('broadcast', { event: 'draft-stream' })                                      — Streaming LLM tokens
+  .subscribe()
 ```
 
 ---
@@ -419,11 +519,12 @@ sidebar:draft-stream      — Stream draft generation tokens
 | Concern | Approach |
 |---|---|
 | **PII Protection** | No customer PII sent to LLM for training. Use API-only LLM access (no data retention by provider). Redact PII before embedding where possible. |
-| **Credential Storage** | OAuth tokens encrypted at rest (AES-256) in PostgreSQL `JSONB`. Rotation on expiry. |
-| **RBAC Enforcement** | Every API call checks workspace membership + role. Context Engine filters results by user's integration access. |
-| **Data Isolation** | All queries scoped by `workspace_id`. Neo4j and pgvector queries include workspace filter. |
-| **Audit Log** | Log all data access, integration syncs, and document generation events. |
-| **SOC 2 Prep** | Structured logging, access controls, encryption in transit (TLS 1.3) and at rest. |
+| **Credential Storage** | OAuth tokens stored via **Supabase Vault** (encrypted secrets management). Refresh token rotation on expiry. |
+| **RBAC Enforcement** | **Row Level Security (RLS)** on every table scoped by `workspace_id` and `workspace_members.role`. Enforced at database level — no bypassing from any API surface. |
+| **Data Isolation** | All queries inherently scoped by RLS. pgvector similarity searches include `workspace_id` filter in the query. |
+| **Auth** | Supabase Auth with JWT tokens. Extension and web app share auth session. Edge Functions validate JWT via `supabase.auth.getUser()`. |
+| **Audit Log** | Postgres trigger-based audit log table; logs data access, integration syncs, and document generation events. |
+| **SOC 2 Prep** | Supabase is SOC 2 Type II certified. Structured logging via Supabase Dashboard + Logflare. Encryption in transit (TLS 1.3) and at rest (AES-256) handled by Supabase. |
 
 ---
 
@@ -432,13 +533,16 @@ sidebar:draft-stream      — Stream draft generation tokens
 | Level | Tool | Scope |
 |---|---|---|
 | Unit | Vitest | Entity extraction logic, relevance scoring, RICE calculations, utility functions |
-| Integration | Vitest + Testcontainers | Adapter sync flows, database queries, queue processing |
-| API | Supertest | Endpoint contracts, auth enforcement, error handling |
+| Integration | Vitest + Supabase local (CLI) | Adapter sync flows, RLS policy validation, RPC function tests, queue processing |
+| Edge Functions | Deno test + Supabase CLI | Edge Function request/response contracts, auth enforcement |
 | E2E | Playwright | Extension sidebar interactions, web dashboard flows, integration OAuth flows |
 | Load | k6 | Concurrent context queries, draft generation under load |
 | LLM Output | Custom eval harness | Citation accuracy, entity extraction recall/precision, draft quality scoring |
+| RLS | pgTAP (Postgres testing) | Verify RLS policies enforce workspace isolation and role-based access correctly |
 
-**CI Pipeline:** Every PR runs unit + integration + API tests. E2E runs on merge to `main`. Load tests run weekly.
+**CI Pipeline:** Every PR runs unit + integration + RLS tests via `supabase db test`. E2E runs on merge to `main`. Load tests run weekly.
+
+**Local dev:** `supabase start` spins up a full local Supabase stack (Postgres, Auth, Realtime, Edge Functions) for testing without touching production.
 
 ---
 
@@ -446,24 +550,29 @@ sidebar:draft-stream      — Stream draft generation tokens
 
 ### Local Development
 
+```bash
+supabase start      # Local Supabase stack (Postgres, Auth, Realtime, Edge Functions)
+pnpm dev            # Turborepo: starts web + extension in parallel
 ```
-docker-compose up   # PostgreSQL, Neo4j, Redis
-pnpm dev            # Turborepo: starts web, api, extension in parallel
-```
+
+No Docker Compose needed — `supabase start` handles everything via the Supabase CLI.
 
 ### Staging / Production
 
 | Component | Service | Notes |
 |---|---|---|
-| API Server | AWS ECS Fargate | Auto-scaling, 2 min health check |
-| Web App | Vercel | Edge deployment, ISR for dashboard |
-| PostgreSQL | AWS RDS (Aurora) | pgvector extension enabled |
-| Neo4j | Neo4j Aura (managed) | Or self-hosted on EC2 |
-| Redis | AWS ElastiCache | For BullMQ job queue |
-| Secrets | AWS Secrets Manager | OAuth tokens, API keys |
-| CDN | CloudFront | Static assets, extension updates |
-| Monitoring | Datadog / Grafana | APM, logs, custom KPI dashboards |
-| Error Tracking | Sentry | Frontend + backend |
+| Database | **Supabase** (managed PostgreSQL) | pgvector enabled; connection pooling via PgBouncer (built-in) |
+| Auth | **Supabase Auth** | JWT-based; supports email, Google, GitHub providers |
+| Realtime | **Supabase Realtime** | Postgres CDC → WebSocket; handles sidebar live updates |
+| Edge Functions | **Supabase Edge Functions** (Deno) | Webhook handlers, LLM calls, integration sync logic |
+| Secrets | **Supabase Vault** | Encrypted storage for OAuth tokens and API keys |
+| Web App | **Vercel** | Edge deployment, ISR for dashboard; connected to Supabase via `@supabase/ssr` |
+| Queue Worker | **Fly.io** or **Railway** (lightweight) | Long-running Node.js process for pg-boss job processing (entity extraction, embedding generation) |
+| Monitoring | **Supabase Dashboard** + **Logflare** | Built-in query performance, auth logs, Realtime metrics |
+| Error Tracking | **Sentry** | Frontend + Edge Functions |
+| CDN | **Vercel Edge Network** | Static assets; extension update manifest |
+
+> **Why a separate worker?** Supabase Edge Functions are designed for short-lived request/response cycles (max 150s). The entity extraction and embedding pipeline involves long-running LLM calls best suited to a persistent worker process consuming pg-boss jobs. A lightweight deployment on Fly.io or Railway keeps costs low.
 
 ### Chrome Extension Distribution
 
@@ -478,11 +587,13 @@ pnpm dev            # Turborepo: starts web, api, extension in parallel
 |---|---|---|---|
 | LLM hallucination in generated docs | High | High | Mandatory citations; user review before publish; confidence indicators |
 | Integration API changes / deprecations | Medium | Medium | Adapter abstraction layer; integration health monitoring; versioned adapters |
-| Latency > 2s for suggestions | Medium | High | Streaming responses; aggressive caching; pre-compute context for active pages |
+| Latency > 2s for suggestions | Medium | High | Streaming responses; Supabase PgBouncer pooling; pre-compute context for active pages |
 | Low adoption (< 40% WAU) | Medium | High | Onboarding wizard; Slack notifications for value moments; PM champion program |
-| Data breach / credential leak | Low | Critical | Encryption at rest + transit; SOC 2 controls; regular pen testing; audit logs |
-| Neo4j scaling at high entity counts | Low | Medium | Shard by workspace; archive stale entities; monitor query performance |
+| Data breach / credential leak | Low | Critical | Supabase Vault + RLS + SOC 2 certified infra; regular pen testing; audit logs |
+| Postgres graph traversal performance at scale | Low | Medium | Index optimization on `entity_relationships`; archive stale entities; migrate to Neo4j if recursive CTEs become a bottleneck beyond MVP |
+| Supabase plan limits (DB size, Edge Function invocations) | Medium | Medium | Monitor usage via Supabase Dashboard; upgrade plan proactively; offload heavy batch work to worker process |
 | Notion polling misses real-time updates | Medium | Low | Reduce polling interval for active users; investigate Notion API updates |
+| pg-boss queue reliability | Low | Medium | pg-boss is battle-tested on Postgres; monitor job failure rates; dead-letter queue for failed jobs |
 
 ---
 
@@ -493,36 +604,47 @@ Project-atlas/
 ├── apps/
 │   ├── web/                    # Next.js dashboard
 │   │   ├── app/                # App router pages
+│   │   │   ├── (auth)/         # Auth pages (login, signup)
+│   │   │   ├── (dashboard)/    # Protected dashboard routes
+│   │   │   └── api/            # Next.js API routes (OAuth callbacks)
 │   │   ├── components/         # React components
-│   │   └── lib/                # Client-side utilities
-│   ├── api/                    # Express API server
-│   │   ├── routes/             # Route handlers
+│   │   └── lib/                # Supabase client helpers, utilities
+│   ├── worker/                 # pg-boss job processor (Node.js)
+│   │   ├── jobs/               # Job handlers
+│   │   │   ├── entity-extraction.ts
+│   │   │   ├── embedding-generation.ts
+│   │   │   └── integration-sync.ts
 │   │   ├── services/           # Business logic
 │   │   │   ├── context/        # Context Engine
-│   │   │   ├── synthesis/      # Synthesis Engine
+│   │   │   ├── synthesis/      # Synthesis Engine (shared with Edge Functions)
 │   │   │   └── priority/       # Priority Engine
-│   │   ├── adapters/           # Integration adapters
-│   │   │   ├── slack/
-│   │   │   ├── jira/
-│   │   │   └── notion/
-│   │   ├── queue/              # BullMQ workers
-│   │   └── middleware/         # Auth, RBAC, error handling
+│   │   └── adapters/           # Integration adapters
+│   │       ├── slack/
+│   │       ├── jira/
+│   │       └── notion/
 │   └── extension/              # Chrome extension
 │       ├── manifest.json
 │       ├── content/            # Content scripts (sidebar injection)
-│       ├── background/         # Service worker
+│       ├── background/         # Service worker (Supabase client init)
 │       └── popup/              # Extension popup UI
 ├── packages/
 │   ├── shared/                 # Shared TypeScript types & utilities
-│   │   ├── types/              # Entity types, API contracts
+│   │   ├── types/              # Entity types, API contracts (generated via supabase gen types)
 │   │   ├── adapters/           # Adapter interface definitions
 │   │   └── utils/              # Shared helpers
-│   ├── ui/                     # Shared UI component library
-│   │   └── components/         # Design system components
-│   └── database/               # Prisma schema + migrations + Neo4j queries
-│       ├── prisma/
-│       └── neo4j/
-├── docker-compose.yml          # Local dev: Postgres, Neo4j, Redis
+│   └── ui/                     # Shared UI component library
+│       └── components/         # Design system components
+├── supabase/
+│   ├── config.toml             # Supabase project config
+│   ├── migrations/             # SQL migrations (schema, RLS policies, indexes)
+│   ├── functions/              # Supabase Edge Functions (Deno)
+│   │   ├── webhooks-slack/     # Slack Events API handler
+│   │   ├── webhooks-jira/      # Jira webhook handler
+│   │   ├── synthesis-draft/    # Draft generation (LLM)
+│   │   ├── synthesis-refine/   # Section refinement (LLM)
+│   │   └── context-extract/    # Entity extraction trigger (enqueues pg-boss job)
+│   ├── seed.sql                # Development seed data
+│   └── tests/                  # pgTAP tests for RLS policies
 ├── turbo.json                  # Turborepo config
 ├── pnpm-workspace.yaml         # pnpm workspace config
 ├── package.json                # Root package.json
